@@ -25,22 +25,22 @@
 ]).
 
 -record(pid_config, {
-  p = 1     :: pos_integer(),
-  i = 0     :: float(),
-  d = 0     :: float(),
-  t = 3     :: pos_integer(),
-  i_min = -10000000  :: integer(),
-  i_max =  10000000  :: integer()
+  p = 1.0 :: float(),
+  i = 0.0 :: float(),
+  d = 0.0 :: float(),
+  t = 3.0 :: float(),
+  i_min = -10000000.0 :: float(),
+  i_max = 10000000.0 :: float()
 }).
 
 -type pid_config() :: #pid_config{}.
 
 -record(state, {
-  config            :: pid_config(),
-  error             :: float(),
-  integral          :: pos_integer(),
-  derivative        :: pos_integer(),
-  target            :: float()
+  config :: pid_config(),
+  error = 0.0 :: float(),
+  integral = 0.0 :: float(),
+  derivative = 0.0 :: float(),
+  target = 0.0 :: float()
 }).
 
 
@@ -75,29 +75,30 @@ setTarget( Pid, Target )
        is_float(Target) ->
   gen_server:call(Pid, {setTarget, [Target]}).
 
--spec(setPID(Pid :: pid(), P :: integer(), I :: float, D :: float(), T :: pos_integer()) ->
+-spec(setPID(Pid :: pid(), P :: number(), I :: number(), D :: number(), T :: number()) ->
   ok).
-setPID( Pid, P, I, D, T )
+setPID(Pid, P, I, D, T)
   when is_pid(Pid),
-       is_integer(P),
-       is_float(I),
-       is_float(D),
-       is_integer(T) ->
-  gen_server:call(Pid, {setPID, [P,I,D,T]}).
+       is_number(P),
+       is_number(I),
+       is_number(D),
+       is_number(T),
+       T > 0 ->
+  gen_server:call(Pid, {setPID, [float(P), float(I), float(D), float(T)]}).
 
--spec(setMinIntegral( Pid :: pid(), Min :: integer() ) ->
+-spec(setMinIntegral(Pid :: pid(), Min :: number()) ->
   ok).
-setMinIntegral( Pid, Min )
+setMinIntegral(Pid, Min)
   when is_pid(Pid),
-  is_integer(Min) ->
-  gen_server:call(Pid, {setMin, [Min]}).
+       is_number(Min) ->
+  gen_server:call(Pid, {setMin, [float(Min)]}).
 
--spec(setMaxIntegral( Pid :: pid(), Min :: integer() ) ->
+-spec(setMaxIntegral(Pid :: pid(), Max :: number()) ->
   ok).
-setMaxIntegral( Pid, Max )
+setMaxIntegral(Pid, Max)
   when is_pid(Pid),
-  is_integer(Max) ->
-  gen_server:call(Pid, {setMax, [Max]}).
+       is_number(Max) ->
+  gen_server:call(Pid, {setMax, [float(Max)]}).
 
 %%====================================================================
 %% Internal functions
@@ -107,7 +108,7 @@ setMaxIntegral( Pid, Max )
   {ok, State :: #state{}} | {ok, State :: #state{}, timeout() | hibernate} |
   {stop, Reason :: term()} | ignore).
 init([Config = #pid_config{}]) ->
-  {ok, #state{config = Config, integral = 0, derivative = 0, error = 0.0, target = 0.0}}.
+  {ok, #state{config = Config}}.
 
 
 -spec(handle_call(atom(), From :: {pid(), Tag :: term()},
@@ -207,29 +208,31 @@ handle_pid_request( Request, Params, State )
   handle_setMax(Target, State).
 
 
-handle_update( UpdatedValue, State ) ->
+handle_update(UpdatedValue, State) ->
   PIDConfig = State#state.config,
   Error = State#state.target - UpdatedValue,
+  T = PIDConfig#pid_config.t,
+  Integral = clamp(
+    State#state.integral + (Error * T),
+    PIDConfig#pid_config.i_min,
+    PIDConfig#pid_config.i_max
+  ),
+  Derivative = (Error - State#state.error) / T,
+  Output = PIDConfig#pid_config.p * Error
+    + PIDConfig#pid_config.i * Integral
+    + PIDConfig#pid_config.d * Derivative,
+  FinalState = State#state{error = Error, integral = Integral, derivative = Derivative},
+  {reply, Output, FinalState}.
 
-  %Prevent the integral term from accumulating above or below pre-determined bounds
-  IntegralDecider = ( State#state.error + Error ) * State#state.integral,
-  NewStateIntegral = State#state{ integral = calculateIntegral( IntegralDecider, Error, State#state.integral, PIDConfig#pid_config.t, PIDConfig#pid_config.i_min, PIDConfig#pid_config.i_max) },
+handle_targetSet(Target, #state{target = Target} = State) ->
+  {reply, ok, State};
+handle_targetSet(Target, State) ->
+  {reply, ok, State#state{target = Target, integral = 0.0, error = 0.0}}.
 
-  NewStateDerivative = NewStateIntegral#state{ derivative = (Error - NewStateIntegral#state.error) / PIDConfig#pid_config.t },
-  Output = PIDConfig#pid_config.p * Error + PIDConfig#pid_config.i * NewStateDerivative#state.integral + PIDConfig#pid_config.d * NewStateDerivative#state.derivative,
-  FinalState = NewStateDerivative#state{ error = Error },
-  {reply, Output, FinalState }.
-
-handle_targetSet( Target, State ) ->
-  {reply, ok, State#state{target = Target} }.
-
-handle_setPID( Params, State ) ->
-  [P|NewList] = Params,
-  [I|NewList2] = NewList,
-  [D|NewList3] = NewList2,
-  [T|_] = NewList3,
-  PidConfigRecord = #pid_config{ p = P, i = I, d = D, t = T},
-  {reply, ok, State#state{config = PidConfigRecord} }.
+handle_setPID([P, I, D, T], State) ->
+  Config = State#state.config,
+  PidConfigRecord = Config#pid_config{p = P, i = I, d = D, t = T},
+  {reply, ok, State#state{config = PidConfigRecord}}.
 
 
 handle_setMin( Target, State ) ->
@@ -242,10 +245,6 @@ handle_setMax( Target, State ) ->
   NewConfig = Config#pid_config{i_max = Target},
   {reply, ok, State#state{config = NewConfig} }.
 
-calculateIntegral( IntegralDecider, Error, PrevIntegral, T, Min, Max)
-  when Error =/= 0,
-       IntegralDecider > Min,
-       IntegralDecider < Max ->
-  PrevIntegral + (Error * T );
-calculateIntegral( _IntegralDecider, _Error, _PrevIntegral, _T, _Min, _Max) ->
-  0.
+clamp(Value, Min, _Max) when Value < Min -> Min;
+clamp(Value, _Min, Max) when Value > Max -> Max;
+clamp(Value, _Min, _Max) -> Value.
